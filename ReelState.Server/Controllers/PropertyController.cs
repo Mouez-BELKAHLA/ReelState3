@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Linq.Expressions;
+using Expr = System.Linq.Expressions.Expression;
 using System.Security.Claims;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
@@ -458,6 +460,30 @@ namespace ReelState.Server.Controllers
             }
         }
 
+        // ---- SQL LIKE helpers for the JSON text columns ----
+        private static string LikeContains(string term) =>
+            "%" + term.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_").Replace("[", "\\[") + "%";
+
+        // Builds: p => Like(p.Col1, pattern1) || Like(p.Col2, pattern2) || ...  (translated to SQL by EF Core)
+        private static Expression<Func<Property, bool>> BuildAnyLike(IEnumerable<(string Column, string Pattern)> terms)
+        {
+            var param = Expr.Parameter(typeof(Property), "p");
+            var like = typeof(DbFunctionsExtensions).GetMethod(
+                nameof(DbFunctionsExtensions.Like),
+                new[] { typeof(DbFunctions), typeof(string), typeof(string), typeof(string) })!;
+
+            Expr? body = null;
+            foreach (var (column, pattern) in terms)
+            {
+                var call = Expr.Call(like,
+                    Expr.Constant(EF.Functions),
+                    Expr.Property(param, column),
+                    Expr.Constant(pattern),
+                    Expr.Constant("\\"));
+                body = body == null ? call : Expr.OrElse(body, call);
+            }
+            return Expr.Lambda<Func<Property, bool>>(body ?? Expr.Constant(false), param);
+        }
         // New debug endpoint specifically for garden searches
         private IDistributedCache SearchCache => HttpContext.RequestServices.GetRequiredService<IDistributedCache>();
 
@@ -596,173 +622,37 @@ namespace ReelState.Server.Controllers
                     query = query.Where(p => p.City.ToLower().Contains(city.ToLower()) ||
                                             p.Address.ToLower().Contains(city.ToLower()));
 
-                // Handle preferences filter - improved for case-insensitivity
-                if (!string.IsNullOrEmpty(preferences))
+                // Preferences and features filters run in SQL (LIKE on the JSON text columns)
+                // instead of loading every approved property into memory.
+                var preferenceList = string.IsNullOrWhiteSpace(preferences)
+                    ? new List<string>()
+                    : preferences.Split(',').Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+                var featureList = string.IsNullOrWhiteSpace(features)
+                    ? new List<string>()
+                    : features.Split(',').Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+
+                if (preferenceList.Count > 0)
                 {
-                    var preferenceList = preferences.Split(',').Select(p => p.Trim()).ToList();
+                    var terms = preferenceList
+                        .Select(s => (nameof(Property.PropertyPreferences), LikeContains(s)))
+                        .ToList();
 
-                    // Special handling for garden in preferences
-                    if (preferenceList.Any(p => p.Equals("garden", StringComparison.OrdinalIgnoreCase)))
-                    {
-                        _logger.LogInformation("Garden found in preferences, adding special handling");
+                    // "garden" in preferences also matches properties whose features contain Garden
+                    if (preferenceList.Any(s => s.Equals("garden", StringComparison.OrdinalIgnoreCase)))
+                        terms.Add((nameof(Property.PropertyFeatures), LikeContains("\"garden\"")));
 
-                        // Get all properties with proper JSON parsing
-                        var allProperties = await query.ToListAsync();
-
-                        // Filter using JSON deserialization
-                        var filteredProperties = allProperties.Where(p => {
-                            // Check if property features contain garden
-                            bool hasGarden = false;
-                            if (!string.IsNullOrEmpty(p.PropertyFeatures))
-                            {
-                                try
-                                {
-                                    var features = System.Text.Json.JsonSerializer.Deserialize<List<string>>(p.PropertyFeatures);
-                                    hasGarden = features != null && features.Any(f => f.Equals("Garden", StringComparison.OrdinalIgnoreCase));
-                                }
-                                catch
-                                {
-                                    hasGarden = p.PropertyFeatures.Contains("Garden") || p.PropertyFeatures.Contains("garden");
-                                }
-                            }
-
-                            // Check preferences
-                            bool matchesPreferences = false;
-                            if (!string.IsNullOrEmpty(p.PropertyPreferences))
-                            {
-                                try
-                                {
-                                    var prefs = System.Text.Json.JsonSerializer.Deserialize<List<string>>(p.PropertyPreferences);
-                                    matchesPreferences = prefs != null && preferenceList.Any(searchPref =>
-                                        prefs.Any(pref => pref.Contains(searchPref, StringComparison.OrdinalIgnoreCase)));
-                                }
-                                catch
-                                {
-                                    matchesPreferences = preferenceList.Any(searchPref =>
-                                        p.PropertyPreferences.Contains(searchPref, StringComparison.OrdinalIgnoreCase));
-                                }
-                            }
-
-                            // Return true if either condition is met
-                            return hasGarden || matchesPreferences;
-                        }).ToList();
-
-                        // Keep only filtered properties IDs
-                        var filteredIds = filteredProperties.Select(p => p.Id).ToList();
-                        query = query.Where(p => filteredIds.Contains(p.Id));
-                    }
-                    else
-                    {
-                        // Regular preference handling without garden
-                        // Get all properties to filter in memory with proper JSON handling
-                        var allProperties = await query.ToListAsync();
-                        var filteredProperties = allProperties.Where(p => {
-                            if (string.IsNullOrEmpty(p.PropertyPreferences))
-                                return false;
-
-                            try
-                            {
-                                // Parse JSON and do case-insensitive comparison
-                                var propPrefs = ParseJsonArrayForSearch(p.PropertyPreferences)
-                                    .Select(pref => pref.ToLowerInvariant())
-                                    .ToList();
-
-                                return preferenceList.Any(searchPref =>
-                                    propPrefs.Any(pref => pref.Contains(searchPref.ToLowerInvariant())));
-                            }
-                            catch
-                            {
-                                // If JSON parsing fails, do simple string contains
-                                return preferenceList.Any(searchPref =>
-                                    p.PropertyPreferences.Contains(searchPref, StringComparison.OrdinalIgnoreCase));
-                            }
-                        }).ToList();
-
-                        // Keep only filtered properties IDs
-                        var filteredIds = filteredProperties.Select(p => p.Id).ToList();
-                        query = query.Where(p => filteredIds.Contains(p.Id));
-                    }
+                    query = query.Where(BuildAnyLike(terms));
                 }
 
-                // Handle features filter - improved for case-insensitivity and proper JSON handling
-                if (!string.IsNullOrEmpty(features))
+                if (featureList.Count > 0)
                 {
-                    var featureList = features.Split(',').Select(f => f.Trim()).ToList();
-                    _logger.LogInformation("Searching for features: {Features}", string.Join(", ", featureList));
+                    // "garden" means the exact feature Garden; other features match as substrings
+                    var patterns = featureList.Any(s => s.Equals("garden", StringComparison.OrdinalIgnoreCase))
+                        ? new List<string> { LikeContains("\"garden\"") }
+                        : featureList.Select(LikeContains).ToList();
 
-                    // Special handling for garden in features
-                    if (featureList.Any(f => f.Equals("garden", StringComparison.OrdinalIgnoreCase) || f.Equals("Garden")))
-                    {
-                        _logger.LogInformation("GARDEN DEBUG - JSON-aware garden search");
-
-                        // Get all properties first
-                        var allProperties = await query.ToListAsync();
-
-                        // Then filter them using proper JSON deserialization
-                        var gardenProperties = allProperties.Where(p => {
-                            if (string.IsNullOrEmpty(p.PropertyFeatures))
-                                return false;
-
-                            try
-                            {
-                                // This is the key part - properly deserialize the JSON
-                                var features = System.Text.Json.JsonSerializer.Deserialize<List<string>>(p.PropertyFeatures);
-                                return features != null &&
-                                      features.Any(f => f.Equals("Garden", StringComparison.OrdinalIgnoreCase));
-                            }
-                            catch (Exception ex)
-                            {
-                                _logger.LogError(ex, "Error parsing PropertyFeatures JSON: {Features}", p.PropertyFeatures);
-                                // Fallback to string contains
-                                return p.PropertyFeatures.Contains("\"Garden\"") ||
-                                       p.PropertyFeatures.Contains("\"garden\"");
-                            }
-                        }).ToList();
-
-                        _logger.LogInformation("GARDEN DEBUG - Found {Count} properties with Garden", gardenProperties.Count);
-
-                        // Use these properties for the result
-                        var filteredIds = gardenProperties.Select(p => p.Id).ToList();
-                        query = query.Where(p => filteredIds.Contains(p.Id));
-                    }
-                    else
-                    {
-                        // Regular feature handling for non-garden features
-                        // Get all properties to filter in memory with proper JSON handling
-                        var allProperties = await query.ToListAsync();
-                        var filteredProperties = allProperties.Where(p => {
-                            if (string.IsNullOrEmpty(p.PropertyFeatures))
-                                return false;
-
-                            try
-                            {
-                                // Parse JSON and do case-insensitive comparison
-                                var propFeatures = ParseJsonArrayForSearch(p.PropertyFeatures)
-                                    .Select(feat => feat.ToLowerInvariant())
-                                    .ToList();
-
-                                var result = featureList.Any(searchFeat =>
-                                    propFeatures.Any(feat => feat.Contains(searchFeat.ToLowerInvariant())));
-
-                                return result;
-                            }
-                            catch (Exception ex)
-                            {
-                                // Log parsing errors
-                                _logger.LogWarning(ex, "Failed to parse features JSON: {Features}", p.PropertyFeatures);
-
-                                // If JSON parsing fails, do simple string contains
-                                return featureList.Any(searchFeat =>
-                                    p.PropertyFeatures.Contains(searchFeat, StringComparison.OrdinalIgnoreCase));
-                            }
-                        }).ToList();
-
-                        // Keep only filtered properties IDs
-                        var filteredIds = filteredProperties.Select(p => p.Id).ToList();
-                        query = query.Where(p => filteredIds.Contains(p.Id));
-                    }
+                    query = query.Where(BuildAnyLike(patterns.Select(p => (nameof(Property.PropertyFeatures), p))));
                 }
-
                 // Get total count before applying pagination
                 var finalQuery = query;
                 var totalCount = await finalQuery.CountAsync();
