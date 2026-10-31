@@ -1,0 +1,7 @@
+"Case","Median","Min","Max","Counted","Errors","NotMiss"
+"newest (no filter)","56.5","47.4","92.2","15","0","0"
+"text q=villa","158.9","121.5","184.4","15","0","0"
+"filters type+city+rooms","42.2","37.4","57.1","15","0","0"
+"features=garden","77.3","58.3","96.6","15","0","0"
+"preferences=quiet","66","51.3","76.8","15","0","0"
+"sortBy=popular","89.9","85.6","109.4","13","0","2"

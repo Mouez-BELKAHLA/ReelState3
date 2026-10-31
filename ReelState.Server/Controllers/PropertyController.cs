@@ -662,22 +662,14 @@ namespace ReelState.Server.Controllers
                 if (sortBy == "popular")
                 {
                     // For popular sorting, we need to join with likes and order by like count
-                    var propertyIds = await finalQuery.Select(p => p.Id).ToListAsync();
-
-                    var likeCounts = await _context.Likes
-                        .Where(l => propertyIds.Contains(l.PropertyId))
-                        .GroupBy(l => l.PropertyId)
-                        .Select(g => new { PropertyId = g.Key, Count = g.Count() })
-                        .ToDictionaryAsync(x => x.PropertyId, x => x.Count);
-
-                    var filteredProperties = await finalQuery.Select(PropertySearchItemDto.Projection).ToListAsync();
-
-                    var sortedProperties = filteredProperties
-                        .OrderByDescending(p => likeCounts.GetValueOrDefault(p.Id, 0))
+                    // Popular sort runs in SQL: count likes per property, sort, and read only the requested page.
+                    var sortedProperties = await finalQuery
+                        .OrderByDescending(p => _context.Likes.Count(l => l.PropertyId == p.Id))
                         .ThenByDescending(p => p.CreatedAt)
                         .Skip((page - 1) * limit)
                         .Take(limit)
-                        .ToList();
+                        .Select(PropertySearchItemDto.Projection)
+                        .ToListAsync();
 
                     _logger.LogInformation("Search found {Count} properties (popular sort)", totalCount);
 
