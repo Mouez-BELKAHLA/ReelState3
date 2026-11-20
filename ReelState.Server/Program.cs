@@ -346,6 +346,7 @@ builder.Services.AddHttpClient<GeminiService>(c => c.Timeout = TimeSpan.FromSeco
 builder.Services.AddScoped<IJwtService, JwtService>();
 builder.Services.AddScoped<IGoogleAuthService, GoogleAuthService>();
 builder.Services.AddScoped<ReelState.Server.Services.NotificationService>();
+builder.Services.AddScoped<ILikeService, LikeService>();
 // Configure static files to serve uploaded files
 builder.Services.AddDirectoryBrowser();
 //builder.Services.AddScoped<NotificationService>(); Duplicated
