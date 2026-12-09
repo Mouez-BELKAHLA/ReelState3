@@ -222,6 +222,21 @@ public class CommentsTests : IClassFixture<TestApiFactory>
     }
 
     [Fact]
+    public async Task Deleting_someone_elses_comment_returns_403_and_keeps_it()
+    {
+        var (author, authorId) = await LoggedInUserAsync();
+        var (other, _) = await LoggedInUserAsync();
+        var propertyId = await SeedPropertyAsync(authorId);
+        var commentId = await PostCommentAsync(author, propertyId, "Mine");
+
+        var delete = await other.DeleteAsync($"/api/v1/comments/{commentId}");
+        var get = await _client.GetAsync($"/api/v1/comments/{commentId}");
+
+        Assert.Equal(HttpStatusCode.Forbidden, delete.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, get.StatusCode);
+    }
+
+    [Fact]
     public async Task Delete_own_comment_returns_204_and_removes_it()
     {
         var (client, userId) = await LoggedInUserAsync();

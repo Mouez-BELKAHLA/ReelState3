@@ -81,7 +81,8 @@ namespace ReelState.Server.Controllers
             return outcome switch
             {
                 CommentOutcome.CommentNotFound => NotFound(),
-                CommentOutcome.NotOwner => Forbid("You can only delete your own comments"),
+                // Forbid() with no argument: a string passed to Forbid() is read as an authentication scheme name, not a message.
+                CommentOutcome.NotOwner => Forbid(),
                 _ => NoContent()
             };
         }
